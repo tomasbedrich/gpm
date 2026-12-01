@@ -29,7 +29,30 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.issue_registry import IssueSeverity, async_create_issue
 from homeassistant.helpers.template import Template
+from homeassistant.loader import (
+    DATA_CUSTOM_COMPONENTS,
+    IntegrationNotLoaded,
+    async_get_custom_components,
+    async_get_loaded_integration,
+)
 from homeassistant.util import slugify
+
+# HA 2026.11 added public functions for what the built-in Marketplace does after
+# an install. Older HA lacks them: clear the cache the same way 2026.11 does it
+# internally, and skip translations (nothing has asked for a new domain's yet).
+# ponytail: drop both fallbacks once min HA is 2026.11
+try:
+    from homeassistant.helpers.translation import async_invalidate_translations
+except ImportError:
+    async_invalidate_translations = None
+try:
+    from homeassistant.loader import async_clear_custom_components_cache
+except ImportError:
+
+    def async_clear_custom_components_cache(hass: HomeAssistant) -> None:
+        """Clear the cached list of custom integrations, as HA 2026.11 does."""
+        hass.data.pop(DATA_CUSTOM_COMPONENTS, None)
+
 
 from .const import (
     DOMAIN,
@@ -429,14 +452,14 @@ class IntegrationRepositoryManager(RepositoryManager):
             )
         except FileExistsError:
             raise AlreadyInstalledError(install_path) from None
-        await self._create_restart_issue("install")
+        await self._after_code_change("install")
 
     @RepositoryManager.ensure_installed
     async def update(self, version: str) -> None:
         """Update / downgrade the installed integration."""
         await super().update(version)
         await self.checkout(version)
-        await self._create_restart_issue("update")
+        await self._after_code_change("update")
 
     @RepositoryManager.ensure_installed
     async def uninstall(self) -> None:
@@ -444,7 +467,34 @@ class IntegrationRepositoryManager(RepositoryManager):
         install_path = await self.get_install_path()
         _LOGGER.info("Uninstalling %s", install_path)
         await self.hass.async_add_executor_job(install_path.unlink)
-        await self._create_restart_issue("uninstall")
+        await self._after_code_change("uninstall")
+
+    async def _after_code_change(self, action: str) -> None:
+        """Make HA see the changed integration, ask for a restart if it can't.
+
+        Code Home Assistant already loaded keeps running until a restart.
+        Integration it hasn't loaded yet is picked up by rescanning custom_components,
+        same as the built-in Marketplace does. Only config flow integrations
+        can be set up without a restart, YAML ones are set up at startup.
+        """
+        name = await self.get_component_name()
+        try:
+            async_get_loaded_integration(self.hass, name)
+            loaded = True
+        except IntegrationNotLoaded:
+            loaded = False
+        async_clear_custom_components_cache(self.hass)
+        if async_invalidate_translations:
+            async_invalidate_translations(self.hass, {name})
+        found = (await async_get_custom_components(self.hass)).get(name)
+        if action == "uninstall":
+            restart = loaded
+        else:
+            restart = loaded or not (found and found.config_flow)
+        if restart:
+            await self._create_restart_issue(action)
+        else:
+            _LOGGER.info("%s of %s done without restart", action.capitalize(), name)
 
     @RepositoryManager.ensure_cloned
     async def get_component_dir(self) -> Path:
