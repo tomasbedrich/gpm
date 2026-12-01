@@ -27,6 +27,7 @@ from custom_components.gpm._manager import (
     async_download,
     async_open,
 )
+from custom_components.gpm.const import DOMAIN
 from git import Git, GitCommandError, Repo
 from pytest_homeassistant_custom_component.test_util.aiohttp import (
     AiohttpClientMocker,
@@ -34,6 +35,8 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
 
 from homeassistant.components.lovelace import LovelaceData
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.loader import DATA_CUSTOM_COMPONENTS, IntegrationNotLoaded
 from homeassistant.setup import async_setup_component
 
 from . import make_zip
@@ -728,3 +731,37 @@ async def test_get_release_notes_client_error(
     with caplog.at_level(logging.WARNING):
         assert await manager.get_release_notes("v1.0.0") is None
     assert "Failed to fetch release notes" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("config_flow", "loaded", "restart"),
+    [(True, False, False), (False, False, True), (True, True, True)],
+)
+async def test_install_restart_required(
+    hass: HomeAssistant,
+    integration_manager: IntegrationRepositoryManager,
+    config_flow: bool,
+    loaded: bool,
+    restart: bool,
+) -> None:
+    """Test restart is required only when HA can't pick up the integration live."""
+    issue_id = "restart_required.awesome_component"
+    hass.data[DATA_CUSTOM_COMPONENTS] = {}  # stale cache must be dropped
+    with (
+        patch(
+            "custom_components.gpm._manager.async_get_custom_components",
+            return_value={"awesome_component": Mock(config_flow=config_flow)},
+        ),
+        patch(
+            "custom_components.gpm._manager.async_get_loaded_integration",
+            side_effect=None if loaded else IntegrationNotLoaded("awesome_component"),
+        ),
+    ):
+        await integration_manager.clone()
+        await integration_manager.install()
+        assert DATA_CUSTOM_COMPONENTS not in hass.data
+        assert bool(ir.async_get(hass).async_get_issue(DOMAIN, issue_id)) is restart
+
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+        await integration_manager.uninstall()
+        assert bool(ir.async_get(hass).async_get_issue(DOMAIN, issue_id)) is loaded
